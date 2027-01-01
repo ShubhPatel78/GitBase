@@ -58,6 +58,8 @@ ROLLBACK;
 
 The issue should be closed and the graph should contain three distinct commits. For an unrelated issue use `CALL vf_close_issue(issue_id, actor_id)` with an active writer. Direct SQL access is trusted. These routines neither authenticate users nor resolve file conflicts.
 
+A file must have been added on the branch or in merged work before it can be deleted. The append procedure uses the highest reachable commit ID with an addition or deletion for that file. This assumes procedure-generated commit order. Imported histories with out-of-order IDs need separate validation.
+
 ## Review and merge
 
 ```mermaid
@@ -71,7 +73,7 @@ flowchart LR
     E --> G[Tag release]
 ```
 
-Both branches need a commit before opening or reviewing a request. The opening procedure captures the source tip. A changed source needs a new request. Each review records both branch tips. If the target advances, review the new pair again on the same request. Only the latest non-comment decision per reviewer for the current pair counts. A reviewer must be active and still own or belong to the project at merge time. Read access permits review. The author cannot approve their own request. Restoring access makes an earlier approval eligible again if both tips still match. At least one approval is required. An outstanding change request blocks the merge. Both branch rows lock in ascending ID order. Opening and merging both check whether the target already contains the source, including through a second parent. Only links marked `CLOSES` change issue state.
+Both branches need a commit before opening or reviewing a request. The opening procedure captures the source tip. Only one request can be open for each source and target branch pair. If the source changes, a writer can run `CALL vf_close_pull_request(pr_id, actor_id);` and open a replacement. Closing preserves the reviews and leaves the branches and issues unchanged. Each review records both branch tips. If the target advances, review the new pair again on the same request. Only the latest non-comment decision per reviewer for the current pair counts. A reviewer must be active and still own or belong to the project at merge time. Read access permits review. The author cannot approve their own request. Restoring access makes an earlier approval eligible again if both tips still match. At least one approval is required. An outstanding change request blocks the merge. Both branch rows lock in ascending ID order. Opening and merging both check whether the target already contains the source, including through a second parent. Only links marked `CLOSES` change issue state.
 
 ## Two-parent history
 
