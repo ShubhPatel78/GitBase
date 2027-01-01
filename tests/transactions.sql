@@ -238,6 +238,14 @@ SAVEPOINT revisions;
 DO $$
 DECLARE n bigint; logs_before bigint;
 BEGIN
+    INSERT INTO repo_files(repository_id,file_name,file_path)
+    VALUES(1,'draft','/draft') RETURNING file_id INTO n;
+    BEGIN
+        CALL vf_append_commit(1,1,8,'Never added',jsonb_build_array(
+            jsonb_build_object('file_id',n,'change_type','DELETED')));
+        RAISE EXCEPTION 'Never-added file deleted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
     SELECT count(*) INTO logs_before FROM user_activity_logs;
     BEGIN
         CALL vf_append_commit(1,1,8,'Mixed repositories',
@@ -257,6 +265,14 @@ BEGIN
            AND content_hash=encode(sha256('abc'::bytea),'hex'))
        OR NOT EXISTS (SELECT FROM file_versions WHERE commit_id=n AND file_id=2 AND content_hash IS NULL)
     THEN RAISE EXCEPTION 'Invalid commit or file metadata'; END IF;
+    BEGIN
+        CALL vf_append_commit(1,1,n,'Delete twice','[{"file_id":2,"change_type":"DELETED"}]');
+        RAISE EXCEPTION 'Repeated deletion accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    CALL vf_append_commit(1,1,n,'Restore','[{"file_id":2,"change_type":"ADDED","content":"restored"}]');
+    SELECT head_commit_id INTO n FROM branches WHERE branch_id=1;
+    CALL vf_append_commit(1,1,n,'Delete restored file','[{"file_id":2,"change_type":"DELETED"}]');
 END;
 $$;
 ROLLBACK TO revisions;
@@ -272,7 +288,7 @@ UPDATE repositories SET is_deleted=true WHERE repository_id=2;
 DO $$
 DECLARE
     repo bigint; main_id bigint; feature bigint; root_id bigint; topic bigint;
-    ticket bigint; other bigint; pr bigint; tip bigint;
+    ticket bigint; other bigint; pr bigint; tip bigint; stale bigint; sibling bigint;
 BEGIN
     IF EXISTS (SELECT FROM vf_contributors WHERE repository_id=2)
         OR EXISTS (SELECT FROM vf_public_repositories WHERE repository_id IN (2,4))
@@ -285,7 +301,18 @@ BEGIN
     SELECT head_commit_id INTO root_id FROM branches WHERE branch_id=main_id;
     CALL vf_create_branch(repo,2,'feature',root_id);
     SELECT branch_id INTO STRICT feature FROM branches WHERE repository_id=repo AND branch_name='feature';
-    CALL vf_append_commit(feature,2,root_id,'Fix export');
+    CALL vf_append_commit(feature,2,root_id,'Draft export');
+    SELECT head_commit_id INTO topic FROM branches WHERE branch_id=feature;
+    CALL vf_open_pull_request(repo,2,feature,main_id,'Original proposal');
+    SELECT pull_request_id INTO STRICT stale FROM pull_requests WHERE repository_id=repo;
+    PERFORM pg_temp.expect_error(format('CALL vf_open_pull_request(%s,1,%s,%s,''Duplicate'')',repo,feature,main_id),'23505');
+    CALL vf_append_commit(feature,2,topic,'Fix export');
+    PERFORM pg_temp.expect_error(format('CALL vf_review_pull_request(%s,3,''APPROVED'')',stale),'40001');
+    PERFORM pg_temp.expect_error(format('CALL vf_close_pull_request(%s,3)',stale),'42501');
+    CALL vf_close_pull_request(stale,2);
+    PERFORM pg_temp.expect_error(format('CALL vf_close_pull_request(%s,2)',stale),'23514');
+    IF NOT EXISTS (SELECT FROM pull_requests WHERE pull_request_id=stale AND status='CLOSED')
+    THEN RAISE EXCEPTION 'Stale request still open'; END IF;
     SELECT head_commit_id INTO topic FROM branches WHERE branch_id=feature;
     CALL vf_create_issue(repo,3,'Fix export');
     SELECT issue_id INTO STRICT ticket FROM repo_issues WHERE repository_id=repo;
@@ -296,7 +323,7 @@ BEGIN
     PERFORM pg_temp.expect_error(format('CALL vf_open_pull_request(%s,2,%s,%s,''Empty source'')',repo,main_id,feature),'23514');
     UPDATE branches SET head_commit_id=root_id WHERE branch_id=main_id;
     CALL vf_open_pull_request(repo,2,feature,main_id,'Fix export');
-    SELECT pull_request_id INTO STRICT pr FROM pull_requests WHERE repository_id=repo;
+    SELECT pull_request_id INTO STRICT pr FROM pull_requests WHERE repository_id=repo AND status='OPEN';
     INSERT INTO pull_request_issue_links(repository_id,pull_request_id,issue_id,link_type)
     VALUES(repo,pr,ticket,'CLOSES'),(repo,pr,other,'REFERENCES');
     PERFORM pg_temp.expect_error(format('CALL vf_review_pull_request(%s,2,''APPROVED'')',pr),'42501');
@@ -323,17 +350,20 @@ BEGIN
     SELECT head_commit_id INTO root_id FROM branches WHERE branch_id=main_id;
     PERFORM pg_temp.expect_error(format('CALL vf_merge_pull_request(%s,1,%s)',pr,root_id),'42501');
     CALL vf_review_pull_request(pr,3,'APPROVED');
-    CALL vf_open_pull_request(repo,2,feature,main_id,'Parallel proposal');
+    CALL vf_create_branch(repo,2,'sibling',topic);
+    SELECT branch_id INTO STRICT sibling FROM branches WHERE repository_id=repo AND branch_name='sibling';
+    CALL vf_open_pull_request(repo,2,sibling,main_id,'Parallel proposal');
     CALL vf_merge_pull_request(pr,1,root_id);
     SELECT head_commit_id INTO tip FROM branches WHERE branch_id=main_id;
     IF NOT EXISTS (SELECT FROM commits WHERE commit_id=tip AND parent_commit_id=root_id AND second_parent_id=topic)
-        OR (SELECT count(*) FROM vf_ancestors(main_id))<>4
+        OR (SELECT count(*) FROM vf_ancestors(main_id))<>5
         OR NOT EXISTS (SELECT FROM repo_issues WHERE issue_id=ticket AND status='CLOSED' AND closed_at IS NOT NULL)
         OR NOT EXISTS (SELECT FROM repo_issues WHERE issue_id=other AND status='OPEN')
         OR NOT EXISTS (SELECT FROM pull_requests WHERE pull_request_id=pr AND status='MERGED')
     THEN RAISE EXCEPTION 'Merge regression'; END IF;
     PERFORM pg_temp.expect_error(format('CALL vf_merge_pull_request(%s,1,%s)',
         (SELECT pull_request_id FROM pull_requests WHERE repository_id=repo AND title='Parallel proposal'),tip),'23514');
+    PERFORM pg_temp.expect_error(format('CALL vf_close_pull_request(%s,1)',pr),'23514');
     CALL vf_close_issue(other,1);
     CALL vf_create_release(repo,1,tip,'v1.0','Export support');
     IF NOT EXISTS (SELECT FROM repo_releases r JOIN repo_tags t USING(repository_id,tag_id)

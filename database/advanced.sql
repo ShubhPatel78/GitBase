@@ -6,6 +6,11 @@ CREATE INDEX IF NOT EXISTS commits_repo_recent_idx
 CREATE INDEX IF NOT EXISTS issues_open_idx
     ON repo_issues (repository_id, created_at DESC) WHERE status = 'OPEN';
 
+-- Also serializes competing opens for the same directed pair.
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_request_per_pair
+    ON pull_requests(repository_id,source_branch_id,target_branch_id)
+    WHERE status='OPEN';
+
 -- A direct INSERT and a procedure call both pass through this trigger.
 CREATE OR REPLACE FUNCTION vf_log_commit() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -74,6 +79,16 @@ BEGIN
                 ELSE jsonb_typeof(change.content) IS DISTINCT FROM 'string' END)
         THEN RAISE EXCEPTION 'Supply file ID, change type and text content except for deletions'
             USING ERRCODE='22023';
+        END IF;
+        -- Registration alone does not put a file on a branch. Only consider
+        -- reachable additions and deletions, including merged work.
+        IF change.change_type='DELETED' AND (
+            SELECT v.change_type FROM vf_ancestors(p_branch) a
+            JOIN file_versions v ON v.commit_id=a.id
+            WHERE v.file_id=change.file_id AND v.change_type IN ('ADDED','DELETED')
+            ORDER BY v.commit_id DESC LIMIT 1
+        ) IS DISTINCT FROM 'ADDED' THEN
+            RAISE EXCEPTION 'File is absent on this branch' USING ERRCODE='23514';
         END IF;
         INSERT INTO file_versions(repository_id,file_id,commit_id,change_type,content_hash,file_size_bytes)
         SELECT b.repository_id,change.file_id,new_id,change.change_type,
@@ -223,6 +238,21 @@ BEGIN
 END;
 $$;
 
+-- Closing does not require the captured source tip to still be current.
+CREATE OR REPLACE PROCEDURE vf_close_pull_request(pr bigint, actor bigint)
+LANGUAGE plpgsql AS $$
+DECLARE req pull_requests%ROWTYPE;
+BEGIN
+    SELECT * INTO STRICT req FROM pull_requests WHERE pull_request_id=pr FOR UPDATE;
+    PERFORM vf_require_role(req.repository_id,actor);
+    IF req.status <> 'OPEN' THEN
+        RAISE EXCEPTION 'Only open requests can be closed' USING ERRCODE='23514';
+    END IF;
+    UPDATE pull_requests SET status='CLOSED',updated_at=clock_timestamp()
+    WHERE pull_request_id=pr;
+END;
+$$;
+
 CREATE OR REPLACE PROCEDURE vf_review_pull_request(pr bigint, actor bigint, decision text, note text DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 DECLARE req pull_requests%ROWTYPE;
@@ -239,7 +269,7 @@ BEGIN
         RAISE EXCEPTION 'Both branches need a commit' USING ERRCODE='23514';
     END IF;
     IF req.review_head_id IS DISTINCT FROM (SELECT head_commit_id FROM branches WHERE branch_id=req.source_branch_id)
-    THEN RAISE EXCEPTION 'Source changed. Open a new request.' USING ERRCODE='40001'; END IF;
+    THEN RAISE EXCEPTION 'Source changed. Close this request before opening a replacement.' USING ERRCODE='40001'; END IF;
     INSERT INTO pull_request_reviews(repository_id,pull_request_id,reviewer_user_id,review_status,review_comment,
         reviewed_source_id,reviewed_target_id)
     VALUES(req.repository_id,pr,actor,decision,note,req.review_head_id,
