@@ -1,0 +1,94 @@
+name: PostgreSQL verification
+on:
+  push:
+    branches: [main, database-workflows]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start disposable PostgreSQL
+        run: |
+          bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+          export PATH="$bin:$PATH"
+          echo "$bin" >> "$GITHUB_PATH"
+          mkdir -m 700 "$RUNNER_TEMP/socket"
+          initdb -A trust -D "$RUNNER_TEMP/db"
+          pg_ctl -D "$RUNNER_TEMP/db" -l "$RUNNER_TEMP/db.log" -o "-k $RUNNER_TEMP/socket -c listen_addresses=''" -w start
+          echo "PGHOST=$RUNNER_TEMP/socket" >> "$GITHUB_ENV"
+          echo PGDATABASE=gitbase_demo >> "$GITHUB_ENV"
+      - name: Schema, reports, transactions and benchmark
+        run: |
+          createdb gitbase_demo
+          psql -X -v ON_ERROR_STOP=1 -c 'SELECT version()' -f database/setup.sql
+          if psql -X -f database/setup.sql 2>setup-error; then exit 1; fi
+          grep -q 'Setup needs an empty database' setup-error
+          psql -X -v ON_ERROR_STOP=1 -f examples/first_commit.sql -f examples/reports.sql
+          psql -X -v ON_ERROR_STOP=1 -f tests/transactions.sql -f tests/transactions.sql -f tests/benchmark.sql
+      - name: Run the documented workflow
+        run: |
+          sed -n '/^```sql$/,/^```$/p' docs/DESIGN.md | sed '/^```/d' > "$RUNNER_TEMP/example.sql"
+          test -s "$RUNNER_TEMP/example.sql"
+          psql -X -v ON_ERROR_STOP=1 -f "$RUNNER_TEMP/example.sql"
+      - name: Row locks
+        run: sh tests/concurrency.sh
+      - name: Compare transaction snapshots
+        run: |
+          set -eu
+          for level in 'READ COMMITTED' 'REPEATABLE READ'; do
+            result=$(psql -XAtq -v ON_ERROR_STOP=1 <<SQL
+          BEGIN ISOLATION LEVEL $level;
+          SELECT coalesce(repository_description,'original') FROM repositories WHERE repository_id=1;
+          \! psql -Xq -c "UPDATE repositories SET repository_description='changed' WHERE repository_id=1"
+          SELECT coalesce(repository_description,'original') FROM repositories WHERE repository_id=1;
+          ROLLBACK;
+          SQL
+          )
+            echo "$level: $result"
+            expected=changed
+            if [ "$level" = 'REPEATABLE READ' ]; then expected=original; fi
+            test "$result" = "$(printf 'original\n%s' "$expected")"
+            test "$(psql -XAtc 'SELECT repository_description FROM repositories WHERE repository_id=1')" = changed
+            psql -Xc 'UPDATE repositories SET repository_description=NULL WHERE repository_id=1'
+          done
+      - name: Competing branch writers
+        run: |
+          set -eu
+          for outcome in ROLLBACK COMMIT; do
+            psql -Xq -v ON_ERROR_STOP=1 -f database/DDL.sql -f database/seed.sql -f database/advanced.sql >/dev/null
+            before=$(psql -XAtc 'SELECT count(*) FROM commits')
+            rm -f ready
+            psql -Xq -v ON_ERROR_STOP=1 <<SQL &
+          BEGIN;
+          CALL vf_append_commit(1,1,8,'first');
+          \! touch ready
+          SELECT pg_sleep(3);
+          $outcome;
+          SQL
+            writer=$!
+            until test -f ready; do kill -0 "$writer"; sleep 0.1; done
+            winner=second
+            if psql -X -v VERBOSITY=verbose -c "CALL vf_append_commit(1,2,8,'second')" 2>err; then
+              test "$outcome" = ROLLBACK
+            else
+              cat err
+              grep -q 40001 err
+              test "$outcome" = COMMIT
+              winner=first
+            fi
+            wait "$writer"
+            test "$(psql -XAtc 'SELECT message FROM vf_history(1) WHERE depth=0')" = "$winner"
+            test "$(psql -XAtc 'SELECT count(*) FROM commits')" = "$((before+1))"
+            test "$(psql -XAtc 'SELECT count(*) FROM user_activity_logs')" = 3
+          done
+      - name: Restart and verify persistence
+        run: |
+          pg_ctl -D "$RUNNER_TEMP/db" -l "$RUNNER_TEMP/db.log" -w restart
+          test "$(psql -XAtc 'SELECT message FROM vf_history(1) WHERE depth=0')" = first
